@@ -1,0 +1,5 @@
+__pycache__/
+testenv/
+unpacked/
+# Built by make_zip.py
+Video Scanner.zip

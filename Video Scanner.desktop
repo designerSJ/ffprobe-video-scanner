@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Video Scanner
+Comment=Check videos for corruption
+Exec=sh -c "cd -- \\"\\$(dirname -- \\"\\$1\\")\\" && exec sh ./video-scanner.sh" sh %k
+Icon=video-x-generic
+Terminal=true
+Categories=AudioVideo;Video;

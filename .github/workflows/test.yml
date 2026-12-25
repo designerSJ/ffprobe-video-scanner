@@ -1,0 +1,60 @@
+# Runs the tests and the real launchers on each system. GitHub starts this on every push.
+name: Test
+on: [push, workflow_dispatch]
+env:
+  QT_QPA_PLATFORM: offscreen
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+          - { name: Ubuntu, os: ubuntu-latest }
+          - { name: CachyOS, os: ubuntu-latest, container: "cachyos/cachyos:latest" }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 20
+    steps:
+      - name: Install FFmpeg (Windows)
+        if: matrix.name == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: Install FFmpeg (macOS)
+        if: matrix.name == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg (Ubuntu)
+        if: matrix.name == 'Ubuntu'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 desktop-file-utils
+      - name: Install FFmpeg (CachyOS)
+        if: matrix.name == 'CachyOS'
+        run: pacman -Syu --noconfirm --needed python ffmpeg libglvnd libxkbcommon fontconfig dbus desktop-file-utils unzip
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        if: matrix.name != 'CachyOS'
+        with:
+          python-version: "3.12"
+
+      # PySide6 is not installed yet, so this also tests the first-start setup.
+      - name: Start with the double-click file (Windows)
+        if: matrix.name == 'Windows'
+        shell: cmd
+        run: call "Video Scanner.bat"
+      - name: Start with the double-click file (macOS)
+        if: matrix.name == 'macOS'
+        run: python3 make_zip.py && ditto -x -k "Video Scanner.zip" unpacked && "./unpacked/Video Scanner/Video Scanner.command"
+      - name: Start with the double-click file (Linux)
+        if: matrix.name == 'Ubuntu' || matrix.name == 'CachyOS'
+        run: |
+          python3 make_zip.py && unzip -q "Video Scanner.zip" -d unpacked
+          desktop-file-validate "unpacked/Video Scanner/Video Scanner.desktop"
+          "./unpacked/Video Scanner/video-scanner.sh"
+
+      - name: Run the tests
+        shell: bash
+        run: |
+          python3 -m venv testenv || python -m venv testenv
+          bin=testenv/bin; [ -d "$bin" ] || bin=testenv/Scripts
+          "$bin/python" -m pip install -r requirements.txt
+          "$bin/python" -m unittest discover -v tests
