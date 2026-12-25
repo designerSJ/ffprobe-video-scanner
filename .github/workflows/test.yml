@@ -1,6 +1,6 @@
-# Runs the tests and the real launchers on each system. GitHub starts this on every push.
+# Runs the tests and the real launchers on each system. Start it by hand from the Actions tab.
 name: Test
-on: [push, workflow_dispatch]
+on: workflow_dispatch
 env:
   QT_QPA_PLATFORM: offscreen
 jobs:
