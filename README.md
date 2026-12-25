@@ -47,7 +47,7 @@ The app only reads your videos. It never changes them.
 1. The file opens and contains video.
 2. The video data continues to the expected end.
 3. A few frames decode at the start, 25%, 50%, 75% and near the end.
-4. No large part of the file is blank.
+4. No part of the file is blank. The app reads up to 2,000 tiny spots, so it can miss a small hole in a large file.
 
 ## What it can miss
 

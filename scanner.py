@@ -6,7 +6,7 @@ ffprobe calls:
 1. Read the container and stream info. A file that cannot be opened stops here.
 2. Read the last few seconds of packets, to see whether the file was cut off.
 3. Decode a handful of frames at the start, 25%, 50%, 75% and near the end.
-4. Read small blocks across the file, to find blank areas left by failed downloads.
+4. Read up to 2,000 tiny blocks across the file, to find blank areas left by failed downloads.
 
 Damage that falls between the sampled points is not seen.
 """
@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -36,8 +37,12 @@ KEYFRAME_WINDOW = 12.0  # seconds searched for a keyframe in formats that seek b
 CALL_TIMEOUT = 60  # seconds allowed for one ffprobe call
 SHORT_GAP = 1.0  # missing seconds at the end that make a file suspicious
 MAX_LOG_LINES = 40
-BLANK_BLOCK = 64 * 1024  # bytes that must all be zero to count as a blank area
-BLANK_SPOTS = 16
+BLOCK = 4096  # bytes read at each spot when looking for blank areas
+BLANK_SPOTS = 2000
+BLANK_PASSES = (0, 4, 2, 6, 1, 5, 3, 7)  # each pass covers the whole file, between the earlier ones
+BLANK_TIME = 3.0  # seconds after which a slow drive gets no further passes
+BLANK_SIZE = 64 * 1024  # zero bytes in a row that count as a blank area
+BLANK_SIZE_PCM = 1024 * 1024  # uncompressed audio stores silence as zeros
 # These codecs pad simple pictures with zeros, so blank blocks are normal.
 PADDED_CODECS = {"rawvideo", "v210", "dnxhd", "prores", "dvvideo", "cfhd", "huffyuv", "ffv1"}
 
@@ -216,6 +221,7 @@ class _Scan:
         self.token = token
         self.result = ScanResult(self.path)
         self.unaligned = False
+        self.has_pcm = False
 
     def run(self) -> ScanResult:
         result = self.result
@@ -285,6 +291,8 @@ class _Scan:
         formats = set(container.get("format_name", "").split(","))
         self.unaligned = bool(formats & UNALIGNED_FORMATS)
         self.formats = formats
+
+        self.has_pcm = any(s.get("codec_name", "").startswith("pcm_") for s in streams)
 
         errors = self.relevant(output.errors)
         if errors:
@@ -407,12 +415,12 @@ class _Scan:
             packets = []
         last = None
         for packet in packets:
-            time = number(packet.get("pts_time"))
-            if time is None:
-                time = number(packet.get("dts_time"))
-            if time is not None:
-                time += number(packet.get("duration_time")) or 0.0
-                last = time if last is None else max(last, time)
+            moment = number(packet.get("pts_time"))
+            if moment is None:
+                moment = number(packet.get("dts_time"))
+            if moment is not None:
+                moment += number(packet.get("duration_time")) or 0.0
+                last = moment if last is None else max(last, moment)
         cut = any("C" in packet.get("flags", "") for packet in packets[-3:])
         return last, cut, output.errors, output.timed_out
 
@@ -465,23 +473,70 @@ class _Scan:
 
     def check_blank_areas(self, stream: dict) -> None:
         size = self.result.size
-        if size < BLANK_BLOCK * 2 or stream.get("codec_name") in PADDED_CODECS:
+        if stream.get("codec_name") in PADDED_CODECS:
             return
-        blank = bytes(BLANK_BLOCK)
+        needed = BLANK_SIZE_PCM if self.has_pcm else BLANK_SIZE
+        spots = self.read_spots(size, needed)
+        blank = [offset for offset, is_blank in spots if is_blank]
+        # Some apps reserve blank space for an index right after the header, which is
+        # harmless. The very first bytes are never part of that.
+        if blank and 0 < blank[0] <= max(2 * BLANK_SIZE, size * 0.01):
+            end = next((o for o, is_blank in spots if o > blank[0] and not is_blank), size)
+            blank = [offset for offset in blank if offset > end]
+        if not blank:
+            return
+
+        # A blank end can be harmless padding, but a hole with data after it cannot.
+        last_data = max((offset for offset, is_blank in spots if not is_blank), default=0)
+        inside = blank[0] < last_data
+        areas = [[blank[0], blank[0]]]
+        for offset in blank[1:]:
+            if offset - areas[-1][1] > size * 0.01:
+                areas.append([offset, offset])
+            areas[-1][1] = offset
+        names = []
+        for first, last in areas[:4]:
+            first, last = first * 100 // size, last * 100 // size
+            names.append(f"{first}%" if first == last else f"{first}% to {last}%")
+        if len(areas) > 4:
+            names.append("and more")
+        self.result.add(
+            Status.CORRUPTED if inside else Status.SUSPICIOUS,
+            f"Parts of the file are blank (at {', '.join(names)}), as after an incomplete download",
+        )
+
+    def read_spots(self, size: int, needed: int) -> list[tuple[int, bool]]:
+        """Read spots across the file. Return (offset, is blank) pairs in file order."""
+        count = min(BLANK_SPOTS, size // BLANK_SIZE)
+        zeros = bytes(BLOCK)
         spots = []
+        started = time.monotonic()
         with open(self.path, "rb", buffering=0) as file:
-            for step in range(BLANK_SPOTS + 1):
-                if self.token.cancelled:
-                    raise Cancelled
-                file.seek((size - BLANK_BLOCK) * step // BLANK_SPOTS)
-                if file.read(BLANK_BLOCK) == blank:
-                    spots.append(step * 100 // BLANK_SPOTS)
-        if spots:
-            where = f"{spots[0]}%" if len(spots) == 1 else f"{spots[0]}% to {spots[-1]}%"
-            self.result.add(
-                Status.SUSPICIOUS,
-                f"Part of the file is blank (around {where}), as after an interrupted download",
-            )
+            for number_of_pass, first in enumerate(BLANK_PASSES):
+                if number_of_pass and time.monotonic() - started > BLANK_TIME:
+                    break
+                for spot in range(first, count, len(BLANK_PASSES)):
+                    if self.token.cancelled:
+                        raise Cancelled
+                    # Holes can repeat at a fixed distance, and evenly spaced spots could
+                    # step over all of them. The golden ratio makes the spacing uneven.
+                    place = (spot + spot * 0.618034 % 1) / count
+                    offset = int(place * (size - BLOCK)) // BLOCK * BLOCK
+                    file.seek(offset)
+                    empty = file.read(BLOCK) == zeros
+                    spots.append((offset, empty and self.is_blank(file, offset, needed)))
+        return sorted(spots)
+
+    @staticmethod
+    def is_blank(file, offset: int, needed: int) -> bool:
+        """Check that the zeros around offset continue for the needed length."""
+        begin = max(0, offset - needed)
+        file.seek(begin)
+        data = file.read(2 * needed)
+        middle = offset - begin
+        before = middle - len(data[:middle].rstrip(b"\0"))
+        after = len(data) - middle - len(data[middle:].lstrip(b"\0"))
+        return before + after >= needed
 
     def decode(self, index: str, interval: str) -> tuple[int, Output]:
         output = self.call(

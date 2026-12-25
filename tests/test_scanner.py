@@ -48,6 +48,14 @@ def setUpModule():
         ["-f", "lavfi", "-i", "testsrc2=size=320x180:duration=6", *tone, folder / "long_audio.mkv"],
         ["-f", "lavfi", "-i", "testsrc2=size=320x180:duration=0.5", folder / "short 100% [é] 视频.mp4"],
     ]
+    silence = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=5.1:d={SECONDS}"]
+    jobs += [
+        [*video, "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "12M", folder / "large.mkv"],
+        [*copy, "-reserve_index_space", "300000", folder / "reserved.mkv"],
+        ["-i", folder / "good.mp4", *silence, "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+         "-c:a", "pcm_s24le", "-min_frag_duration", "0", "-chunk_duration", "500000",
+         folder / "silent_pcm.mov"],
+    ]
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda job: ffmpeg(*job), jobs))
 
@@ -111,6 +119,26 @@ class ScanTests(unittest.TestCase):
             with self.subTest(source):
                 path = damaged(source, "blank_" + source, blank(0.4, 0.6))
                 self.check(path, Status.CORRUPTED, "blank")
+
+    def test_small_repeating_holes(self):
+        """Based on a real download with a 1 MB hole every 3 MB, between the decoded samples."""
+
+        def change(data):
+            data = bytearray(data)
+            hole = 100 * 1024
+            for start in range(int(len(data) * 0.31), int(len(data) * 0.44), 3 * hole):
+                data[start : start + hole] = bytes(hole)
+            return bytes(data)
+
+        path = damaged("large.mkv", "holes.mkv", change)
+        self.check(path, Status.CORRUPTED, "blank (at 3")
+
+    def test_healthy_zeros(self):
+        """Silent uncompressed audio and reserved index space contain long runs of zeros."""
+        for name in ("silent_pcm.mov", "reserved.mkv"):
+            with self.subTest(name):
+                self.assertIn(bytes(64 * 1024), (folder / name).read_bytes())
+                self.check(folder / name, Status.OK)
 
     def test_not_a_video(self):
         path = folder / "text.mp4"
